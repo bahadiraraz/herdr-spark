@@ -2,7 +2,7 @@
 //! in front, then an arrival burst (border wave, icon dive, sparks).
 
 use crate::config::{is_wide, mix, Config, Rgb};
-use crate::geometry::{edge_cells, heavy, path_edges, Pt, Scene};
+use crate::geometry::{edge_cells, heavy, is_box, path_edges, Chip, End, Pt, Scene};
 use crate::paint::{Cell, Content, Painter};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ fn ms_since(t: Instant) -> f64 {
 pub fn animate(
     scene: &Scene,
     path: &[Pt],
-    dst: &str,
+    dst: &End,
     painter: &mut Painter,
     content: &Content,
     cfg: &Config,
@@ -73,9 +73,8 @@ pub fn animate(
                 let d = (head - i as f64 - 0.5).max(0.0);
                 // one line: the upper border of a horizontal gap, the left one of a vertical gap
                 // (they meet in the same corner cell, so turns stay continuous)
-                let sides = edge_cells(&edges[i]);
-                let take = if cfg.lines >= 2 { sides.len() } else { 1 };
-                for (cell, side) in sides.into_iter().take(take) {
+                let sides = lit_sides(scene, &edges[i], cfg.lines);
+                for (cell, side) in sides {
                     let o = scene.original(cell.0, cell.1);
                     let base_g = o.as_ref().map(|x| x.0.clone()).unwrap_or_else(|| {
                         if side == 'L' || side == 'R' {
@@ -96,11 +95,17 @@ pub fn animate(
                             mix(body, mix(body, scene.border, 0.6), (k - 0.6) / 0.4)
                         }
                     };
-                    cells.insert(cell, Cell::fg(&heavy(&base_g, side), col));
+                    // a pane's name tag on the border keeps its letters and lights up
+                    let g = if is_box(&base_g) || o.is_none() {
+                        heavy(&base_g, side)
+                    } else {
+                        base_g
+                    };
+                    cells.insert(cell, Cell::fg(&g, col));
                 }
             }
             if hi >= 1 && p < 1.0 {
-                let hc = edge_cells(&edges[hi - 1]);
+                let hc = lit_sides(scene, &edges[hi - 1], 1);
                 let (a, b) = (path[hi - 1], path[hi]);
                 if let (Some(&(c0, _)), Some(ic)) = (hc.first(), cfg.icon_for(b.0 - a.0, b.1 - a.1))
                 {
@@ -136,6 +141,21 @@ pub fn animate(
     }
     let travel_ms = ms_since(t0);
 
+    let tb = Instant::now();
+    let dst = match dst {
+        End::Pane(id) => id.as_str(),
+        End::Chip(chip) => {
+            frames += chip_glow(scene, chip, painter, cfg, slow);
+            return Stats {
+                path_edges: l,
+                travel_ms,
+                burst_ms: ms_since(tb),
+                total_ms: ms_since(t0),
+                frames,
+            };
+        }
+    };
+
     // ---- arrival burst
     let r = scene.panes[dst];
     let ring = r.ring();
@@ -164,7 +184,6 @@ pub fn animate(
         })
         .collect();
     let spark_ch = ["\x1b[1m*", "\x1b[1m+", "•", "·"];
-    let tb = Instant::now();
     if cfg.burst > 0.0 {
         let boom = 480.0 * slow * cfg.burst;
         let mut drawn_b: HashSet<Pt> = HashSet::new();
@@ -276,4 +295,92 @@ pub fn animate(
         total_ms: ms_since(t0),
         frames,
     }
+}
+
+/// The border cells lit for one gap segment. One line: the upper side of a
+/// horizontal gap and the left side of a vertical one (they meet in the same
+/// corner cell, so turns stay continuous). At the edge of the pane area the
+/// outer side is the tab bar (never drawn on) or the sidebar's separator line.
+fn lit_sides(scene: &Scene, e: &crate::geometry::Edge, lines: u32) -> Vec<(Pt, char)> {
+    let mut sides: Vec<(Pt, char)> = edge_cells(e)
+        .into_iter()
+        .filter(|(c, _)| c.1 >= 0 && c.1 < scene.area_h && c.0 < scene.area_w)
+        .filter(|(c, _)| c.0 >= 0 || (c.0 == -1 && scene.sep.is_some()))
+        .collect();
+    if lines < 2 {
+        sides.truncate(1);
+    }
+    sides
+}
+
+/// Arrival at a tab or a sidebar row: the name lights up like a struck match,
+/// starting where the spark came in, then cools back to its own colours.
+fn chip_glow(scene: &Scene, chip: &Chip, painter: &mut Painter, cfg: &Config, slow: f64) -> usize {
+    let (white, ice, body) = cfg.palette();
+    let dark: Rgb = (40, 42, 54);
+    let cells = chip.cells();
+    let n = cells.len().max(1) as f64;
+    // where the spark touches the chip: under a tab, the sidebar side of a row
+    let entry = if chip.top {
+        (chip.node.0 - chip.x) as f64
+    } else {
+        n - 1.0
+    };
+    // the border cells right next to the chip glow with it
+    let rim: Vec<(Pt, String, Rgb)> = if chip.top {
+        (chip.x..chip.x + n as i32)
+            .filter_map(|x| {
+                scene
+                    .original(x, 0)
+                    .filter(|(g, _)| is_box(g))
+                    .map(|(g, c)| ((x, 0), g, c))
+            })
+            .collect()
+    } else {
+        (chip.y - 1..=chip.y + 1)
+            .filter_map(|y| scene.original(-1, y).map(|(g, c)| ((-1, y), g, c)))
+            .collect()
+    };
+    let boom = 620.0 * slow * cfg.burst.max(0.35);
+    let t0 = Instant::now();
+    let mut frames = 0;
+    loop {
+        let q = (ms_since(t0) / boom).min(1.0);
+        let front = q * 2.2 * n;
+        let mut out: HashMap<Pt, Cell> = HashMap::new();
+        for (i, (p, g)) in cells.iter().enumerate() {
+            let d = (i as f64 - entry).abs();
+            if q >= 0.92 || d > front {
+                out.insert(*p, Cell::styled(g, chip.fg, chip.bg, false));
+                continue;
+            }
+            // just reached: white hot; then cyan; then back to the chip's colours
+            let heat = ((front - d) / n.max(4.0)).min(1.0);
+            let (fg, bg) = if q < 0.55 {
+                (dark, mix(white, body, heat * 0.9))
+            } else {
+                let k = (q - 0.55) / 0.37;
+                let back = chip.bg.unwrap_or(dark);
+                (mix(dark, chip.fg, k), mix(body, back, k))
+            };
+            out.insert(*p, Cell::styled(g, fg, Some(bg), true));
+        }
+        for (p, g, c) in &rim {
+            let col = if q < 0.5 {
+                mix(white, ice, q * 2.0)
+            } else {
+                mix(body, *c, (q - 0.5) / 0.5)
+            };
+            let side = if chip.top { 'T' } else { 'L' };
+            let g = if q < 0.85 { heavy(g, side) } else { g.clone() };
+            out.insert(*p, Cell::fg(&g, if q < 0.92 { col } else { *c }));
+        }
+        painter.frame(&out);
+        frames += 1;
+        if q >= 1.0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    frames
 }

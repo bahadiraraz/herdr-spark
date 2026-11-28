@@ -83,6 +83,21 @@ pub fn schema() -> Vec<(&'static str, Value, &'static str)> {
             json!("#bd93f9"),
             "your theme's focused pane border",
         ),
+        (
+            "separator_color",
+            json!("#282a36"),
+            "your theme's line between the sidebar and the panes",
+        ),
+        (
+            "background_check",
+            json!(""),
+            "agents outside Herdr: a command run as `<command> <name>`; exit 0 = it is one",
+        ),
+        (
+            "background_workspace",
+            json!(""),
+            "the workspace whose sidebar row stands for those agents (name or prefix)",
+        ),
     ]
 }
 
@@ -227,6 +242,9 @@ pub struct Config {
     pub dive: bool,
     pub border: Rgb,
     pub focus: Rgb,
+    pub sep: Rgb,
+    pub background_check: String,
+    pub background_workspace: String,
 }
 
 fn f(m: &Map<String, Value>, k: &str, d: f64) -> f64 {
@@ -271,6 +289,9 @@ impl Config {
             dive: b(&m, "dive", true),
             border: hex(&s(&m, "border_color", "#6272a4"), (98, 114, 164)),
             focus: hex(&s(&m, "focus_color", "#bd93f9"), (189, 147, 249)),
+            sep: hex(&s(&m, "separator_color", "#282a36"), (40, 42, 54)),
+            background_check: s(&m, "background_check", ""),
+            background_workspace: s(&m, "background_workspace", ""),
         }
     }
 

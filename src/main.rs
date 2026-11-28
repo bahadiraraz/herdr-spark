@@ -10,8 +10,8 @@ mod playground;
 mod shim;
 
 use config::Config;
-use geometry::{Rect, Scene};
-use paint::{Content, Painter};
+use geometry::{Chip, End, Rect, Scene};
+use paint::{Content, Painter, Screen};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -32,7 +32,9 @@ Usage:
                                            (dir: a PATH entry before the real herdr; auto-picked)
   herdr-spark uninstall-shim [dir]
 
-<from>/<to>: a live agent name or a pane id (w1:p3); \".\" is the calling pane.
+<from>/<to>: a live agent name, a pane id (w1:p3), \".\" for the calling pane, or
+ws:<name> for a workspace. A receiver on another tab gets the spark at its tab
+in the tab bar; one in another workspace at its row in the sidebar.
 
 Environment:
   SPARK_CONFIG   settings file (default: Herdr's plugin config dir, config.toml)
@@ -42,94 +44,251 @@ Environment:
   SPARK_SLOWMO   extra duration multiplier (for screen recordings)
   SPARK_OFF      set to disable the shim";
 
-fn resolve(who: &str) -> Result<(String, Option<String>), String> {
+/// Who a spark comes from or goes to, before we know where it shows on screen.
+#[derive(Default)]
+struct Who {
+    pane: Option<String>,
+    agent: Option<String>,
+    workspace: Option<String>,
+    /// an agent running outside Herdr (see `background_check`)
+    background: bool,
+}
+
+fn find_workspace(snap: &Value, want: &str) -> Option<String> {
+    let ws = snap["workspaces"].as_array()?;
+    let id = |w: &Value| w["workspace_id"].as_str().map(String::from);
+    let label = |w: &Value| w["label"].as_str().unwrap_or("").to_string();
+    ws.iter()
+        .find(|w| w["workspace_id"].as_str() == Some(want) || label(w) == want)
+        .or_else(|| ws.iter().find(|w| label(w).starts_with(want)))
+        .and_then(id)
+}
+
+fn is_background(name: &str, cfg: &Config) -> bool {
+    let mut cmd = cfg.background_check.split_whitespace();
+    let Some(exe) = cmd.next() else { return false };
+    std::process::Command::new(exe)
+        .args(cmd)
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn resolve(who: &str, snap: &Value, cfg: &Config) -> Result<Who, String> {
     if who == "." || who == "self" {
-        return std::env::var("HERDR_PANE_ID")
-            .map(|p| (p, None))
-            .map_err(|_| "'.' needs HERDR_PANE_ID (run inside a Herdr pane)".to_string());
+        let p = std::env::var("HERDR_PANE_ID")
+            .map_err(|_| "'.' needs HERDR_PANE_ID (run inside a Herdr pane)".to_string())?;
+        return Ok(Who {
+            pane: Some(p),
+            ..Default::default()
+        });
     }
-    let is_id = who.starts_with('w') && who.contains(":p");
-    if is_id {
-        return Ok((who.to_string(), None));
+    if let Some(w) = who.strip_prefix("ws:") {
+        return Ok(Who {
+            workspace: Some(find_workspace(snap, w).ok_or(format!("no workspace {w}"))?),
+            ..Default::default()
+        });
+    }
+    if who.starts_with('w') && who.contains(":p") {
+        return Ok(Who {
+            pane: Some(who.to_string()),
+            ..Default::default()
+        });
+    }
+    let named = snap["agents"]
+        .as_array()
+        .and_then(|a| a.iter().find(|a| a["name"].as_str() == Some(who)))
+        .and_then(|a| a["pane_id"].as_str());
+    if let Some(p) = named {
+        return Ok(Who {
+            pane: Some(p.to_string()),
+            agent: Some(who.to_string()),
+            ..Default::default()
+        });
+    }
+    if is_background(who, cfg) {
+        return Ok(Who {
+            agent: Some(who.to_string()),
+            background: true,
+            ..Default::default()
+        });
     }
     let a = herdr::call(&["agent", "get", who])?;
-    let pid = a["agent"]["pane_id"]
-        .as_str()
-        .ok_or("agent has no pane")?
-        .to_string();
-    Ok((pid, Some(who.to_string())))
-}
-
-pub struct Prepared {
-    pub src: String,
-    pub dst: String,
-    pub dst_agent: Option<String>,
-    pub scene: Scene,
-    pub offscreen: Option<&'static str>,
-    pub visible: bool,
-    pub zoomed: bool,
-}
-
-fn prepare(src_who: &str, dst_who: &str, cfg: &Config) -> Result<Prepared, String> {
-    let (src, _) = resolve(src_who)?;
-    let (dst, dst_agent) = resolve(dst_who)?;
-    let sp = herdr::call(&["pane", "get", &src])?["pane"].clone();
-    let dp = herdr::call(&["pane", "get", &dst])?["pane"].clone();
-    let lay = herdr::call(&["pane", "layout", "--pane", &dst])?;
-    let lay = if lay.get("layout").is_some() {
-        lay["layout"].clone()
-    } else {
-        lay
-    };
-    let snap = herdr::call(&["api", "snapshot"])?;
-    let visible_tab = snap["snapshot"]["focused_tab_id"]
-        .as_str()
-        .unwrap_or("")
-        .to_string();
-    let ws = dp["workspace_id"].as_str().unwrap_or("");
-    let tab = dp["tab_id"].as_str().unwrap_or("").to_string();
-    let mut labels = HashMap::new();
-    if let Some(ps) = herdr::call(&["pane", "list", "--workspace", ws])?["panes"].as_array() {
-        for p in ps {
-            if p["tab_id"].as_str() == Some(&tab) {
-                if let Some(l) = p["label"].as_str() {
-                    labels.insert(
-                        p["pane_id"].as_str().unwrap_or("").to_string(),
-                        l.to_string(),
-                    );
-                }
-            }
-        }
-    }
-    let scene = Scene::new(&lay, labels, cfg.border, cfg.focus);
-    let offscreen = if sp["tab_id"] != dp["tab_id"] {
-        Some(if sp["workspace_id"] == dp["workspace_id"] {
-            "tab"
-        } else {
-            "workspace"
-        })
-    } else {
-        None
-    };
-    Ok(Prepared {
-        src,
-        dst,
-        dst_agent,
-        scene,
-        offscreen,
-        visible: tab == visible_tab,
-        zoomed: lay["zoomed"].as_bool().unwrap_or(false),
+    let pid = a["agent"]["pane_id"].as_str().ok_or("agent has no pane")?;
+    Ok(Who {
+        pane: Some(pid.to_string()),
+        agent: Some(who.to_string()),
+        ..Default::default()
     })
 }
 
-fn deliver(dst: &str, agent: &Option<String>, msg: &str) {
-    match agent {
-        Some(a) => {
-            let _ = herdr::run_raw(&["agent", "prompt", a, msg]);
+/// Where an end shows on screen.
+#[derive(Clone, Debug, PartialEq)]
+enum Place {
+    /// a pane of the tab on screen
+    Pane(String),
+    /// another tab of the workspace on screen: its tab in the tab bar
+    Tab(String),
+    /// another workspace: its row in the sidebar
+    Workspace(String),
+    Nowhere,
+}
+
+struct View<'a> {
+    snap: &'a Value,
+    tab: String,
+    workspace: String,
+}
+
+impl View<'_> {
+    /// Herdr shows a workspace's git branch under its name when the root pane of
+    /// its first tab is inside a git repository.
+    fn shows_branch(&self, ws: &Value) -> bool {
+        let id = ws["workspace_id"].as_str();
+        let tab = self.snap["tabs"]
+            .as_array()
+            .and_then(|ts| ts.iter().find(|t| t["workspace_id"].as_str() == id))
+            .and_then(|t| t["tab_id"].as_str());
+        let root = self.snap["layouts"]
+            .as_array()
+            .and_then(|ls| ls.iter().find(|l| l["tab_id"].as_str() == tab))
+            .and_then(|l| l["panes"][0]["pane_id"].as_str());
+        let pane = self.snap["panes"]
+            .as_array()
+            .and_then(|ps| ps.iter().find(|p| p["pane_id"].as_str() == root));
+        let Some(p) = pane else { return false };
+        let cwd = p["foreground_cwd"]
+            .as_str()
+            .or_else(|| p["cwd"].as_str())
+            .unwrap_or("");
+        std::path::Path::new(cwd)
+            .ancestors()
+            .any(|d| d.join(".git").exists())
+    }
+
+    fn place(&self, w: &Who, cfg: &Config) -> Place {
+        if w.background {
+            return find_workspace(self.snap, &cfg.background_workspace)
+                .filter(|_| !cfg.background_workspace.is_empty())
+                .map(Place::Workspace)
+                .unwrap_or(Place::Nowhere);
         }
-        None => {
-            let _ = herdr::run_raw(&["pane", "send-text", dst, msg]);
-            let _ = herdr::run_raw(&["pane", "send-keys", dst, "enter"]);
+        if let Some(ws) = &w.workspace {
+            return Place::Workspace(ws.clone());
+        }
+        let Some(pid) = &w.pane else {
+            return Place::Nowhere;
+        };
+        let pane = self.snap["panes"]
+            .as_array()
+            .and_then(|ps| ps.iter().find(|p| p["pane_id"].as_str() == Some(pid)));
+        let Some(p) = pane else {
+            return Place::Nowhere;
+        };
+        let (tab, ws) = (
+            p["tab_id"].as_str().unwrap_or(""),
+            p["workspace_id"].as_str().unwrap_or(""),
+        );
+        if tab == self.tab {
+            Place::Pane(pid.clone())
+        } else if ws == self.workspace {
+            Place::Tab(tab.to_string())
+        } else {
+            Place::Workspace(ws.to_string())
+        }
+    }
+
+    /// The tab or sidebar row standing for a hidden place, laid out the way
+    /// Herdr draws its chrome: tabs as "  name  " one cell apart; the sidebar
+    /// either expanded (rows from the third line, name at column 3) or
+    /// collapsed to a narrow strip ("N ·" from the first line).
+    fn chip(&self, place: &Place, scr: Screen, scene: &Scene) -> Option<Chip> {
+        match place {
+            Place::Tab(id) => {
+                let mut x = 0;
+                for t in self.snap["tabs"].as_array()? {
+                    if t["workspace_id"].as_str() != Some(&self.workspace) {
+                        continue;
+                    }
+                    let label = t["label"].as_str().unwrap_or("");
+                    let w = label.chars().count() as i32;
+                    if t["tab_id"].as_str() == Some(id) {
+                        if x + w + 4 > scene.area_w {
+                            return None; // scrolled out of the tab bar
+                        }
+                        return Some(Chip {
+                            x,
+                            y: -scr.yo,
+                            text: format!("  {label}  "),
+                            fg: (130, 140, 180),
+                            bg: Some((68, 71, 90)),
+                            node: (x + 2 + w / 2, 0),
+                            top: true,
+                        });
+                    }
+                    x += w + 5;
+                }
+                None
+            }
+            Place::Workspace(id) => {
+                if scr.xo < 2 {
+                    return None; // no sidebar
+                }
+                let wss = self.snap["workspaces"].as_array()?;
+                let k = wss
+                    .iter()
+                    .position(|w| w["workspace_id"].as_str() == Some(id))?
+                    as i32;
+                let selected = *id == self.workspace;
+                let (text, x, row, fg) = if scr.xo <= 6 {
+                    (format!("{} ", k + 1), -scr.xo, k, (98, 114, 164))
+                } else {
+                    let label = wss[k as usize]["label"].as_str().unwrap_or("");
+                    // the name and the blank cells up to the separator, so the light
+                    // flows in from the gap
+                    let room = (scr.xo - 4).max(1) as usize;
+                    let name: String = label.chars().take(room).collect();
+                    let text = format!("{name:<room$}");
+                    // a workspace whose first pane sits in a git repository shows its
+                    // branch on a second line
+                    let above: i32 = wss[..k as usize]
+                        .iter()
+                        .map(|w| 1 + self.shows_branch(w) as i32)
+                        .sum();
+                    (text, 3 - scr.xo, 2 + above, (210, 210, 220))
+                };
+                if scr.xo > 6 && row > scr.rows / 2 - 2 {
+                    return None; // below the visible part of the list
+                }
+                let y = row - scr.yo;
+                Some(Chip {
+                    x,
+                    y,
+                    text,
+                    fg: if selected { (248, 248, 242) } else { fg },
+                    bg: if selected { Some((55, 60, 82)) } else { None },
+                    node: (0, y.clamp(0, scene.area_h)),
+                    top: false,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn deliver(w: &Who, msg: &str) -> Result<(), String> {
+    match (&w.agent, &w.pane) {
+        (Some(a), Some(_)) => herdr::run_raw(&["agent", "prompt", a, msg]).map(|_| ()),
+        (None, Some(p)) => {
+            herdr::run_raw(&["pane", "send-text", p, msg])?;
+            herdr::run_raw(&["pane", "send-keys", p, "enter"]).map(|_| ())
+        }
+        _ => {
+            Err("this receiver is not a Herdr pane: the spark was drawn, nothing delivered".into())
         }
     }
 }
@@ -145,47 +304,105 @@ fn spark(cmd: &str, args: &[String]) -> Result<(), String> {
         .unwrap_or(1.0)
         * cfg.duration;
     let t0 = Instant::now();
-    let pr = prepare(&args[0], &args[1], &cfg)?;
-    let path = if pr.zoomed {
-        vec![]
-    } else {
-        pr.scene
-            .plan(&pr.src, &pr.dst, pr.offscreen, &cfg.exit, &cfg.enter)
+    let snap = herdr::call(&["api", "snapshot"])?["snapshot"].clone();
+    let view = View {
+        snap: &snap,
+        tab: snap["focused_tab_id"].as_str().unwrap_or("").to_string(),
+        workspace: snap["focused_workspace_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
     };
+    let src = resolve(&args[0], &snap, &cfg)?;
+    let dst = resolve(&args[1], &snap, &cfg)?;
+    let (sp, dp) = (view.place(&src, &cfg), view.place(&dst, &cfg));
+    let layout = snap["layouts"]
+        .as_array()
+        .and_then(|l| l.iter().find(|l| l["tab_id"].as_str() == Some(&view.tab)))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut labels = HashMap::new();
+    for p in snap["panes"].as_array().into_iter().flatten() {
+        if p["tab_id"].as_str() == Some(&view.tab) {
+            if let (Some(id), Some(l)) = (p["pane_id"].as_str(), p["label"].as_str()) {
+                labels.insert(id.to_string(), l.to_string());
+            }
+        }
+    }
+    let mut scene = Scene::new(&layout, labels, cfg.border, cfg.focus);
+    let zoomed = layout["zoomed"].as_bool().unwrap_or(false);
     let mut log = json!({
-        "src": pr.src, "dst": pr.dst, "offscreen": pr.offscreen, "visible": pr.visible,
-        "zoomed": pr.zoomed, "prep_ms": t0.elapsed().as_secs_f64() * 1000.0,
+        "src": args[0], "dst": args[1], "from": format!("{sp:?}"), "to": format!("{dp:?}"),
+        "zoomed": zoomed, "prep_ms": t0.elapsed().as_secs_f64() * 1000.0,
         "start_unix_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
     });
-    if cmd == "path" {
-        log["path"] = json!(path);
-        println!("{log}");
-        return Ok(());
-    }
-    if pr.visible {
-        let clients = herdr::local_clients(&herdr::session_name()?);
-        let mut painter = Painter::new(&clients, pr.scene.area_w, pr.scene.area_h);
-        log["clients"] = json!(painter.clients());
-        if painter.clients() > 0 {
-            let rect: Rect = pr.scene.panes[&pr.dst];
-            let content = match herdr::run_raw(&[
-                "pane", "read", &pr.dst, "--source", "visible", "--format", "ansi",
-            ]) {
-                Ok(t) => Content::parse(&t, rect),
-                Err(_) => Content::unknown(rect), // unknown content: draw nothing inside the pane
+    let clients = if dp == Place::Nowhere || scene.panes.is_empty() {
+        vec![]
+    } else {
+        herdr::local_clients(&herdr::session_name()?)
+    };
+    let mut painter = Painter::new(&clients, scene.area_w, scene.area_h);
+    log["clients"] = json!(painter.clients());
+    if let Some(scr) = painter.screen() {
+        if scr.xo > 0 {
+            scene.sep = Some(cfg.sep);
+        }
+        let end = |p: &Place| match p {
+            Place::Pane(id) => Some(End::Pane(id.clone())),
+            other => view.chip(other, scr, &scene).map(End::Chip),
+        };
+        if let Some(to) = end(&dp) {
+            // an unknown sender comes in from the sidebar edge, level with the receiver
+            let from = end(&sp).unwrap_or_else(|| {
+                let y = match &to {
+                    End::Pane(id) => scene.panes[id].center().1 as i32,
+                    End::Chip(c) => c.node.1,
+                };
+                End::Chip(Chip {
+                    x: 0,
+                    y: 0,
+                    text: String::new(),
+                    fg: cfg.border,
+                    bg: None,
+                    node: (0, y),
+                    top: false,
+                })
+            });
+            let path = if zoomed {
+                vec![]
+            } else {
+                scene.plan_ends(&from, &to, &cfg.exit, &cfg.enter)
             };
-            let st = anim::animate(
-                &pr.scene,
-                &path,
-                &pr.dst,
-                &mut painter,
-                &content,
-                &cfg,
-                slow,
-            );
+            if cmd == "path" {
+                log["path"] = json!(path);
+                log["chip"] = json!(match &to {
+                    End::Chip(c) =>
+                        json!({"x": c.x, "y": c.y, "text": c.text, "node": [c.node.0, c.node.1]}),
+                    _ => Value::Null,
+                });
+                println!("{log}");
+                return Ok(());
+            }
+            let content = match &to {
+                End::Pane(id) => {
+                    let rect: Rect = scene.panes[id];
+                    match herdr::run_raw(&[
+                        "pane", "read", id, "--source", "visible", "--format", "ansi",
+                    ]) {
+                        Ok(t) => Content::parse(&t, rect),
+                        Err(_) => Content::unknown(rect), // unknown content: draw nothing inside
+                    }
+                }
+                End::Chip(_) => Content::unknown(Rect {
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 0,
+                }),
+            };
+            let st = anim::animate(&scene, &path, &to, &mut painter, &content, &cfg, slow);
             log["bytes"] = json!(painter.bytes);
             log["write_failed"] = json!(painter.failed);
-            painter.finish(); // Herdr repaints from its own model: nothing is left behind
             log["path_edges"] = json!(st.path_edges);
             log["travel_ms"] = json!(st.travel_ms);
             log["burst_ms"] = json!(st.burst_ms);
@@ -193,9 +410,15 @@ fn spark(cmd: &str, args: &[String]) -> Result<(), String> {
             log["frames"] = json!(st.frames);
         }
     }
+    painter.finish(); // Herdr repaints from its own model: nothing is left behind
+    if cmd == "path" {
+        println!("{log}");
+        return Ok(());
+    }
+    let mut res = Ok(());
     if cmd == "send" {
         let t = Instant::now();
-        deliver(&pr.dst, &pr.dst_agent, &args[2..].join(" "));
+        res = deliver(&dst, &args[2..].join(" "));
         log["deliver_ms"] = json!(t.elapsed().as_secs_f64() * 1000.0);
     }
     log["total_ms"] = json!(t0.elapsed().as_secs_f64() * 1000.0);
@@ -210,7 +433,7 @@ fn spark(cmd: &str, args: &[String]) -> Result<(), String> {
             let _ = writeln!(f, "{log}");
         }
     }
-    Ok(())
+    res
 }
 
 /// Open the settings screen as a centred Herdr popup (used by the plugin action).

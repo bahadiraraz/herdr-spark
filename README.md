@@ -23,6 +23,7 @@ a spark runs through the gaps between the panes and bursts into the receiver.</p
 ## Features
 
 - **Runs through the gaps.** The spark follows the gaps between pane borders, turns at the corners, and leaves the sender from its name tag.
+- **Reaches hidden panes too.** A receiver on another tab gets the spark at its tab in the tab bar; one in another workspace at its row in the sidebar (expanded or collapsed). The name lights up and cools back down.
 - **Arrival burst.** A light wave runs around the receiver's border and sparks land on the empty part of its pane. Text on screen is never covered.
 - **Works with your agents as they are.** Turn on auto mode once and every plain `herdr agent prompt`, `pane send-text` or `pane run` draws a spark.
 - **Leaves nothing behind.** Herdr repaints from its own model afterwards. No flicker, no input to any pane, focus never moves.
@@ -70,7 +71,8 @@ script falls straight through to the real `herdr`, so it can't break the
 | `herdr-spark config [set <key> <value>]` | print or change settings from the shell |
 | `herdr-spark playground --setup` | build demo tabs to try everything |
 
-`<from>` and `<to>` are agent names or pane ids (`w1:p3`); `.` is the calling pane.
+`<from>` and `<to>` are agent names, pane ids (`w1:p3`), `.` for the calling pane,
+or `ws:<name>` for a workspace's sidebar row.
 Auto mode also puts the `herdr-spark` command on your `PATH`.
 
 ## Settings
@@ -106,6 +108,9 @@ is optional:
 | `exit` / `enter` | `label` | where the spark leaves / enters: `label` `middle` `corner` `nearest` |
 | `wave` / `sparks` / `dive` | `true` | arrival effects |
 | `border_color` / `focus_color` | Dracula | your theme's pane border colours |
+| `separator_color` | Dracula | the line between the sidebar and the panes |
+| `background_check` | | agents that run outside Herdr: a command run as `<command> <name>`, exit 0 means it is one |
+| `background_workspace` | | the workspace whose sidebar row stands for those agents (name or prefix) |
 
 ## Playground
 
@@ -138,16 +143,21 @@ client:
 3. **Burst.** Just before the burst, the receiver's visible content is read with
    `herdr pane read --format ansi`. Sparks only land on empty cells, and each
    cell gets its original content back.
-4. **Clean up.** The client gets `SIGWINCH`, and Herdr repaints everything from
+4. **Hidden ends.** For a pane on another tab or workspace, the spark runs to
+   the tab bar or along the sidebar's separator line instead, and the tab or the
+   sidebar row lights up. Their positions follow Herdr's own layout of the tab
+   bar and the sidebar.
+5. **Clean up.** The client gets `SIGWINCH`, and Herdr repaints everything from
    its own model inside a synchronized update.
 
 ## Limitations
 
 - **Local clients only.** SSH and `--remote` clients don't see the spark; the
   message is still delivered.
-- **Hidden receiver.** If the receiver's tab isn't visible, nothing is drawn.
-- **Hidden sender.** If the sender is on another tab, the spark enters from the
-  tab bar; if it is in another workspace, from the sidebar.
+- **Hidden panes.** A pane on another tab is shown by its tab in the tab bar, a
+  pane in another workspace by the workspace's row in the sidebar. A tab that has
+  scrolled out of the tab bar, or a row below the visible part of the sidebar,
+  gets no spark.
 - **Layout.** herdr-spark assumes the sidebar is on the left and the tab bar is on
   top. Clients whose size doesn't match the pane area are skipped.
 - **Theme.** Border colours default to Dracula; set `border_color` and

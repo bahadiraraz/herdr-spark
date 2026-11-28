@@ -12,6 +12,9 @@ use std::os::fd::RawFd;
 pub struct Cell {
     pub glyph: String,
     pub fg: Option<Rgb>,
+    /// background (None = the terminal's own) and bold, used by the chrome glow
+    pub bg: Option<Rgb>,
+    pub bold: bool,
 }
 
 impl Cell {
@@ -19,16 +22,28 @@ impl Cell {
         Cell {
             glyph: g.to_string(),
             fg: Some(c),
+            bg: None,
+            bold: false,
+        }
+    }
+    pub fn styled(g: &str, fg: Rgb, bg: Option<Rgb>, bold: bool) -> Cell {
+        Cell {
+            glyph: g.to_string(),
+            fg: Some(fg),
+            bg,
+            bold,
         }
     }
     pub fn raw(s: String) -> Cell {
-        Cell { glyph: s, fg: None }
+        Cell {
+            glyph: s,
+            fg: None,
+            bg: None,
+            bold: false,
+        }
     }
     pub fn skip() -> Cell {
-        Cell {
-            glyph: String::new(),
-            fg: None,
-        }
+        Cell::raw(String::new())
     }
 }
 
@@ -37,6 +52,16 @@ struct Out {
     fd: RawFd,
     xo: i32,
     yo: i32,
+    rows: i32,
+}
+
+/// Where the pane area sits on a client's screen: the sidebar is left of it
+/// (`xo` columns, separator included) and the tab bar above it (`yo` rows).
+#[derive(Clone, Copy, Debug)]
+pub struct Screen {
+    pub xo: i32,
+    pub yo: i32,
+    pub rows: i32,
 }
 
 pub struct Painter {
@@ -80,6 +105,7 @@ impl Painter {
                         fd,
                         xo: cols - area_w,
                         yo: rows - area_h,
+                        rows,
                     });
                 }
                 _ => unsafe {
@@ -98,6 +124,15 @@ impl Painter {
 
     pub fn clients(&self) -> usize {
         self.outs.len()
+    }
+
+    /// Screen geometry of the first client (the chrome is laid out from it).
+    pub fn screen(&self) -> Option<Screen> {
+        self.outs.first().map(|o| Screen {
+            xo: o.xo,
+            yo: o.yo,
+            rows: o.rows,
+        })
     }
 
     /// Finish partial writes; a half-written escape sequence would corrupt the
@@ -150,7 +185,7 @@ impl Painter {
         }
         for o in &self.outs {
             let mut buf = String::from("\x1b[?2026h\x1b7"); // synchronized update, save cursor + attrs
-            let mut last_fg: Option<Rgb> = None;
+            let mut last_fg: Option<(Rgb, Option<Rgb>, bool)> = None;
             let mut last_pos: Option<Pt> = None;
             for ((c, r), cell) in &diff {
                 let (ac, ar) = (c + o.xo, r + o.yo);
@@ -166,9 +201,14 @@ impl Painter {
                 }
                 match cell.fg {
                     Some(fg) => {
-                        if last_fg != Some(fg) {
-                            buf.push_str(&format!("\x1b[0;38;2;{};{};{}m", fg.0, fg.1, fg.2));
-                            last_fg = Some(fg);
+                        let style = (fg, cell.bg, cell.bold);
+                        if last_fg != Some(style) {
+                            buf.push_str(&format!("\x1b[0;38;2;{};{};{}", fg.0, fg.1, fg.2));
+                            if let Some(bg) = cell.bg {
+                                buf.push_str(&format!(";48;2;{};{};{}", bg.0, bg.1, bg.2));
+                            }
+                            buf.push_str(if cell.bold { ";1m" } else { "m" });
+                            last_fg = Some(style);
                         }
                     }
                     None => {

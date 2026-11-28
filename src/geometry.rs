@@ -71,6 +71,43 @@ impl Rect {
     }
 }
 
+/// A spot in Herdr's own chrome that stands for a pane the user can't see: its
+/// tab in the tab bar, or its workspace row in the sidebar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chip {
+    /// first cell, pane-area coordinates (the chrome sits at negative x or y)
+    pub x: i32,
+    pub y: i32,
+    pub text: String,
+    pub fg: Rgb,
+    pub bg: Option<Rgb>,
+    /// lattice node where the spark meets it: under a tab, or beside a sidebar row
+    pub node: Pt,
+    /// true for a tab (the spark comes from below), false for a sidebar row
+    pub top: bool,
+}
+
+impl Chip {
+    pub fn cells(&self) -> Vec<(Pt, String)> {
+        self.text
+            .chars()
+            .enumerate()
+            .map(|(i, c)| ((self.x + i as i32, self.y), c.to_string()))
+            .collect()
+    }
+}
+
+/// One end of a spark.
+#[derive(Clone, Debug)]
+pub enum End {
+    Pane(String),
+    Chip(Chip),
+}
+
+pub fn is_box(g: &str) -> bool {
+    matches!(g, "─" | "│" | "┌" | "┐" | "└" | "┘")
+}
+
 pub struct Scene {
     pub area_w: i32,
     pub area_h: i32,
@@ -80,6 +117,8 @@ pub struct Scene {
     owner: HashMap<Pt, String>,
     pub border: Rgb,
     pub focus: Rgb,
+    /// colour of the line between the sidebar and the panes; None = no sidebar
+    pub sep: Option<Rgb>,
 }
 
 pub fn border_glyph(r: &Rect, label: Option<&String>, c: i32, row: i32) -> String {
@@ -158,11 +197,15 @@ impl Scene {
             owner,
             border,
             focus,
+            sep: None,
         }
     }
 
     /// What Herdr has drawn in a border cell: glyph and colour.
     pub fn original(&self, c: i32, r: i32) -> Option<(String, Rgb)> {
+        if c == -1 && r >= 0 && r < self.area_h {
+            return self.sep.map(|s| ("│".to_string(), s));
+        }
         let id = self.owner.get(&(c, r))?;
         let g = border_glyph(&self.panes[id], self.labels.get(id), c, r);
         Some((
@@ -427,6 +470,43 @@ impl Scene {
                 if !p2.is_empty() {
                     path = p2;
                 }
+            }
+        }
+        path
+    }
+}
+
+impl Scene {
+    fn end_point(&self, e: &End) -> (f64, f64) {
+        match e {
+            End::Pane(id) => self.panes[id].center(),
+            End::Chip(c) => (c.node.0 as f64, c.node.1 as f64),
+        }
+    }
+
+    /// Route between any two ends: panes on screen, tabs, sidebar rows.
+    pub fn plan_ends(&self, src: &End, dst: &End, exit: &str, enter: &str) -> Vec<Pt> {
+        if let (End::Pane(s), End::Pane(d)) = (src, dst) {
+            return self.plan(s, d, None, exit, enter);
+        }
+        let nodes = |e: &End, other: (f64, f64), mode: &str| -> HashSet<Pt> {
+            match e {
+                End::Pane(id) => self.anchors(id, other, mode),
+                End::Chip(c) => [c.node].into_iter().collect(),
+            }
+        };
+        let s = nodes(src, self.end_point(dst), exit);
+        let t = nodes(dst, self.end_point(src), enter);
+        if s == t {
+            return vec![];
+        }
+        let srcmap: HashMap<Pt, f64> = s.iter().map(|p| (*p, 0.0)).collect();
+        let path = self.route(&srcmap, &t);
+        if path.len() < 2 {
+            if let End::Pane(id) = dst {
+                // the label anchor can be cut off from the lattice: any border point will do
+                let t2 = self.panes[id].perimeter();
+                return self.route(&srcmap, &t2);
             }
         }
         path
