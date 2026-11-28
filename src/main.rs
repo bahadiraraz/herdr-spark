@@ -78,12 +78,27 @@ fn is_background(name: &str, cfg: &Config) -> bool {
         .unwrap_or(false)
 }
 
+/// A pane moved to another workspace gets a new id; its processes keep the
+/// old one in HERDR_PANE_ID, which Herdr still resolves for them.
+fn current_pane_id(id: &str, snap: &Value) -> String {
+    let known = snap["panes"]
+        .as_array()
+        .is_some_and(|ps| ps.iter().any(|p| p["pane_id"].as_str() == Some(id)));
+    if known {
+        return id.to_string();
+    }
+    herdr::call(&["pane", "get", id])
+        .ok()
+        .and_then(|v| v["pane"]["pane_id"].as_str().map(String::from))
+        .unwrap_or_else(|| id.to_string())
+}
+
 fn resolve(who: &str, snap: &Value, cfg: &Config) -> Result<Who, String> {
     if who == "." || who == "self" {
         let p = std::env::var("HERDR_PANE_ID")
             .map_err(|_| "'.' needs HERDR_PANE_ID (run inside a Herdr pane)".to_string())?;
         return Ok(Who {
-            pane: Some(p),
+            pane: Some(current_pane_id(&p, snap)),
             ..Default::default()
         });
     }
@@ -95,7 +110,7 @@ fn resolve(who: &str, snap: &Value, cfg: &Config) -> Result<Who, String> {
     }
     if who.starts_with('w') && who.contains(":p") {
         return Ok(Who {
-            pane: Some(who.to_string()),
+            pane: Some(current_pane_id(who, snap)),
             ..Default::default()
         });
     }
