@@ -1,0 +1,52 @@
+# herdr-spark: a spark jumps through the gaps between panes whenever one agent
+# messages another. The `herdr-spark` binary does the drawing; this manifest adds
+# the settings popup and the playground. Settings live in Herdr's plugin config
+# dir (herdr plugin config-dir herdr-spark) as config.toml.
+
+id = "herdr-spark"
+name = "herdr-spark"
+version = "0.1.0"
+description = "A spark jumps between panes whenever one agent messages another."
+min_herdr_version = "0.9.0"
+platforms = ["macos", "linux"]
+
+[[build]]
+command = ["cargo", "build", "--release"]
+
+# Settings screen: every change is saved to config.toml and previewed right away.
+[[panes]]
+id = "settings"
+title = "herdr-spark settings"
+placement = "popup"
+width = 68
+height = 34
+command = ["./target/release/herdr-spark", "settings"]
+
+[[actions]]
+id = "settings"
+title = "Spark: settings"
+description = "Open the herdr-spark settings popup."
+command = ["./target/release/herdr-spark", "open-settings"]
+
+[[actions]]
+id = "playground"
+title = "Spark: open the playground"
+description = "Create demo tabs with different layouts and a control panel to fire sparks."
+command = ["./target/release/herdr-spark", "playground", "--setup"]
+
+# Keeps the optional `herdr` shim's copy of the binary in sync after updates
+# (does nothing unless `herdr-spark install-shim` was run).
+[[startup]]
+command = ["./target/release/herdr-spark", "refresh-shim"]
+
+[[actions]]
+id = "enable"
+title = "Spark: enable for every message"
+description = "Install the herdr shim so plain `herdr agent prompt` calls draw sparks."
+command = ["./target/release/herdr-spark", "install-shim"]
+
+[[actions]]
+id = "disable"
+title = "Spark: disable"
+description = "Remove the herdr shim; herdr keeps working exactly as before."
+command = ["./target/release/herdr-spark", "uninstall-shim"]

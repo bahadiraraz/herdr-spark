@@ -1,0 +1,4 @@
+target/
+*.log
+.readme-preview.html
+.badge-styles.html
