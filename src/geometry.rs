@@ -535,14 +535,15 @@ pub fn path_edges(path: &[Pt]) -> Vec<Edge> {
 }
 
 /// The two border cells either side of a gap segment ('L','R','T','B' = which
-/// side of the cell the gap is on). Cells outside the pane area are skipped.
+/// side of the cell the gap is on). Cells above the pane area are skipped.
 pub fn edge_cells(e: &Edge) -> Vec<(Pt, char)> {
     let v = match e.kind {
         Kind::V => vec![((e.x - 1, e.y), 'R'), ((e.x, e.y), 'L')],
         Kind::H => vec![((e.x, e.y - 1), 'B'), ((e.x, e.y), 'T')],
     };
+    // x = -1 is the sidebar's separator line; callers decide what to draw on
     v.into_iter()
-        .filter(|(c, _)| c.0 >= 0 && c.1 >= 0)
+        .filter(|(c, _)| c.0 >= -1 && c.1 >= 0)
         .collect()
 }
 

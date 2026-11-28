@@ -23,7 +23,8 @@ a spark runs through the gaps between the panes and bursts into the receiver.</p
 ## Features
 
 - **Runs through the gaps.** The spark follows the gaps between pane borders, turns at the corners, and leaves the sender from its name tag.
-- **Reaches hidden panes too.** A receiver on another tab gets the spark at its tab in the tab bar; one in another workspace at its row in the sidebar (expanded or collapsed). The name lights up and cools back down.
+- **Reaches hidden panes too.** A receiver on another tab gets the spark at its tab in the tab bar. One in another workspace gets it at its own row in the sidebar's agent list, or at the workspace's row. The name lights up and cools back down.
+- **Works with grouped agent lists.** With [herdr-groups](https://github.com/bahadiraraz/herdr-groups) the spark runs from group to group along the sidebar, row to row.
 - **Arrival burst.** A light wave runs around the receiver's border and sparks land on the empty part of its pane. Text on screen is never covered.
 - **Works with your agents as they are.** Turn on auto mode once and every plain `herdr agent prompt`, `pane send-text` or `pane run` draws a spark.
 - **Leaves nothing behind.** Herdr repaints from its own model afterwards. No flicker, no input to any pane, focus never moves.
@@ -154,8 +155,9 @@ client:
 
 - **Local clients only.** SSH and `--remote` clients don't see the spark; the
   message is still delivered.
-- **Hidden panes.** A pane on another tab is shown by its tab in the tab bar, a
-  pane in another workspace by the workspace's row in the sidebar. A tab that has
+- **Hidden panes.** A pane on another tab is shown by its tab in the tab bar. A
+  pane in another workspace is shown by its agent's row when the agent list is
+  sorted by herdr-groups, otherwise by the workspace's row. A tab that has
   scrolled out of the tab bar, or a row below the visible part of the sidebar,
   gets no spark.
 - **Layout.** herdr-spark assumes the sidebar is on the left and the tab bar is on

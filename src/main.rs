@@ -135,6 +135,9 @@ enum Place {
     Tab(String),
     /// another workspace: its row in the sidebar
     Workspace(String),
+    /// a pane in another workspace: its agent's row in the sidebar's agent list
+    /// (grouped by herdr-groups / herdr-gruplu), else the workspace's row
+    Agent(String, String),
     Nowhere,
 }
 
@@ -198,7 +201,7 @@ impl View<'_> {
         } else if ws == self.workspace {
             Place::Tab(tab.to_string())
         } else {
-            Place::Workspace(ws.to_string())
+            Place::Agent(pid.clone(), ws.to_string())
         }
     }
 
@@ -261,7 +264,7 @@ impl View<'_> {
                         .sum();
                     (text, 3 - scr.xo, 2 + above, (210, 210, 220))
                 };
-                if scr.xo > 6 && row > scr.rows / 2 - 2 {
+                if scr.xo > 6 && row > (scr.rows - 1) / 2 - 1 {
                     return None; // below the visible part of the list
                 }
                 let y = row - scr.yo;
@@ -275,9 +278,136 @@ impl View<'_> {
                     top: false,
                 })
             }
+            Place::Agent(pane, ws) => self
+                .agent_chip(pane, scr, scene)
+                .or_else(|| self.chip(&Place::Workspace(ws.clone()), scr, scene)),
             _ => None,
         }
     }
+
+    /// The sidebar's agent list in display order. Herdr sorts it by the view a
+    /// plugin sets: herdr-groups sorts by the `$gg` token, then (when following
+    /// messages) by latest state change, then by `$gk`; herdr-gruplu by `$gk`.
+    /// Without either, the order is Herdr's own and not known here.
+    fn agent_rows(&self) -> Vec<&Value> {
+        let Some(all) = self.snap["agents"].as_array() else {
+            return vec![];
+        };
+        let tok = |a: &Value, k: &str| a["tokens"][k].as_str().map(String::from);
+        let has_gg = all.iter().any(|a| tok(a, "gg").is_some());
+        if !has_gg && !all.iter().any(|a| tok(a, "gk").is_some()) {
+            return vec![];
+        }
+        let (follow, only_current) = if has_gg {
+            groups_settings()
+        } else {
+            (false, false)
+        };
+        let mut v: Vec<&Value> = all
+            .iter()
+            .filter(|a| !only_current || a["workspace_id"].as_str() == Some(&self.workspace))
+            .collect();
+        let key = |a: &Value, k: &str| tok(a, k).unwrap_or_else(|| "\u{10FFFF}".into());
+        v.sort_by(|a, b| {
+            key(a, "gg")
+                .cmp(&key(b, "gg"))
+                .then_with(|| {
+                    if follow {
+                        b["state_change_seq"]
+                            .as_i64()
+                            .cmp(&a["state_change_seq"].as_i64())
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| key(a, "gk").cmp(&key(b, "gk")))
+        });
+        v
+    }
+
+    /// An agent's row in the expanded sidebar's agent list: "● name · tab",
+    /// the list starting four lines below the middle of the screen.
+    fn agent_chip(&self, pane: &str, scr: Screen, scene: &Scene) -> Option<Chip> {
+        if scr.xo <= 6 {
+            return None; // collapsed sidebar: no agent list
+        }
+        let rows = self.agent_rows();
+        let k = rows
+            .iter()
+            .position(|a| a["pane_id"].as_str() == Some(pane))? as i32;
+        let row = (scr.rows - 1) / 2 + 4 + k;
+        if row > scr.rows - 2 {
+            return None; // scrolled below the list's visible part
+        }
+        let a = rows[k as usize];
+        let tok = |n: &str| a["tokens"][n].as_str().filter(|s| !s.is_empty());
+        let room = (scr.xo - 4).max(1) as usize;
+        let (x, text) = match (a["agent"].as_str(), tok("uyku")) {
+            // an agent put to sleep by herdr-uyku: "z name" where the dot would be
+            (Some("letta"), Some(z)) => (1, ellipsize(z, room + 2)),
+            _ => {
+                let name = a["name"]
+                    .as_str()
+                    .or_else(|| a["agent"].as_str())
+                    .unwrap_or("?");
+                let n = name.chars().count();
+                // Herdr shares the row between the name and " · tab"
+                let width = match tok("tabk") {
+                    Some(tab) if n + 3 + tab.chars().count() > room => {
+                        let avail = room.saturating_sub(3);
+                        avail
+                            .div_ceil(2)
+                            .max(avail.saturating_sub(tab.chars().count()))
+                    }
+                    _ => room,
+                };
+                (3, ellipsize(name, width))
+            }
+        };
+        let y = row - scr.yo;
+        Some(Chip {
+            x: x - scr.xo,
+            y,
+            text,
+            fg: (210, 210, 220),
+            bg: None,
+            node: (0, y.clamp(0, scene.area_h)),
+            top: false,
+        })
+    }
+}
+
+fn ellipsize(s: &str, width: usize) -> String {
+    if s.chars().count() <= width {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(width.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// herdr-groups' `follow_messages` (default on) and `only_current_group` (off).
+fn groups_settings() -> (bool, bool) {
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| s.starts_with('/'))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config")
+        });
+    let doc = std::fs::read_to_string(base.join("herdr/plugins/config/herdr-groups/config.toml"))
+        .ok()
+        .and_then(|s| s.parse::<toml_edit::DocumentMut>().ok());
+    let get = |k: &str, d: bool| {
+        doc.as_ref()
+            .and_then(|d| d.get(k))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(d)
+    };
+    (
+        get("follow_messages", true),
+        get("only_current_group", false),
+    )
 }
 
 fn deliver(w: &Who, msg: &str) -> Result<(), String> {
